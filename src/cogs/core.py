@@ -22,7 +22,7 @@ class Core(commands.Cog):
             for chk in checks:
                 if getattr(chk, "__qualname__", "").startswith("is_owner") or "OWNER" in chk.__qualname__:
                     owner_only = True
-            if cmd.name == "sync":  # hardcode since we know it's owner only
+            if cmd.name in {"sync", "botstatus"}:  # hardcode since we know these are owner only
                 owner_only = True
 
             desc = cmd.description or ""

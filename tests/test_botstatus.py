@@ -1,0 +1,193 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import src.cogs.botstatus as module
+from src.ark_service import ArkStatus
+from src.cogs.botstatus import (
+    BotStatus, format_duration, parse_throttled, read_cpu_temp, read_meminfo, recent_update_lines,
+    update_run_has_problem,
+)
+
+
+def write(text):
+    handle = tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt")
+    handle.write(text)
+    handle.close()
+    return Path(handle.name)
+
+
+class HelperTests(unittest.TestCase):
+    def test_format_duration(self):
+        self.assertEqual(format_duration(5), "0m 5s")
+        self.assertEqual(format_duration(3725), "1h 2m")
+        self.assertEqual(format_duration(90061), "1d 1h 1m")
+        self.assertEqual(format_duration(-4), "0m 0s")
+
+    def test_cpu_temp(self):
+        self.assertAlmostEqual(read_cpu_temp(str(write("52900\n"))), 52.9)
+        self.assertIsNone(read_cpu_temp(str(write("garbage"))))
+        self.assertIsNone(read_cpu_temp("/nonexistent/thermal"))
+
+    def test_meminfo(self):
+        path = write("MemTotal:       16000 kB\nMemFree: 5 kB\nMemAvailable:    4000 kB\n")
+        self.assertEqual(read_meminfo(str(path)), (16000, 4000))
+        self.assertIsNone(read_meminfo(str(write("MemTotal: 5 kB\n"))))
+        self.assertIsNone(read_meminfo("/nonexistent/meminfo"))
+
+    def test_throttled_flags(self):
+        self.assertEqual(parse_throttled("throttled=0x0"), ([], []))
+        self.assertEqual(parse_throttled("throttled=0x50005"), (["under-voltage", "throttled"], ["under-voltage", "throttled"]))
+        self.assertEqual(parse_throttled("throttled=0x50000"), ([], ["under-voltage", "throttled"]))
+        self.assertIsNone(parse_throttled("nonsense"))
+        self.assertIsNone(parse_throttled(None))
+
+    def test_update_log_uses_only_the_latest_run_and_ignores_pip_noise(self):
+        path = write(
+            "Requirement already satisfied: attrs in ./.venv\n"
+            "[update] Restarting systemd service: discord-bot.service\n"
+            "[update 2026-11-20 02:00:03] Tests FAILED:\n"
+            "[update 2026-11-20 02:00:04] ROLLING BACK to abc1234\n"
+            "[update 2026-11-28 02:00:03] Already up to date at 6e5d7e2; nothing to do.\n"
+        )
+        lines = recent_update_lines(path)
+        self.assertEqual(lines, ["[update 2026-11-28 02:00:03] Already up to date at 6e5d7e2; nothing to do."])
+        self.assertFalse(update_run_has_problem(lines))
+
+    def test_rollback_in_latest_run_is_flagged_even_if_last_line_is_calm(self):
+        path = write(
+            "[update 2026-11-28 02:00:03] Updating aaa -> bbb\n"
+            "[update 2026-11-28 02:00:20] Tests FAILED:\n"
+            "[update 2026-11-28 02:00:21] ROLLING BACK to aaa\n"
+            "[update 2026-11-28 02:00:21] Service was never restarted; it is still running the previous version.\n"
+        )
+        lines = recent_update_lines(path)
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(update_run_has_problem(lines))
+
+    def test_update_log_missing_or_hostile(self):
+        self.assertEqual(recent_update_lines(Path("/nonexistent/update.log")), [])
+        lines = recent_update_lines(write("[update 2026-11-28 02:00:03] hi `@everyone` \x1b[31m red\n"))
+        self.assertNotIn("`", lines[0])
+        self.assertNotIn("\x1b", lines[0])
+
+
+def fake_interaction(user_id):
+    return SimpleNamespace(
+        user=SimpleNamespace(id=user_id),
+        response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+
+def fake_bot(cogs=None, extensions=()):
+    cogs = cogs or {}
+    return SimpleNamespace(
+        latency=0.042, guilds=[object()], extensions=set(extensions),
+        get_cog=lambda name: cogs.get(name), ark_rcon_service=SimpleNamespace(
+            status=AsyncMock(return_value=ArkStatus(True, True, ("A", "B")))),
+    )
+
+
+def embed_text(embed):
+    return embed.description + "\n" + "\n".join(f"{f.name}\n{f.value}" for f in embed.fields)
+
+
+class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_non_owner_is_refused_privately_and_nothing_is_collected(self):
+        cog = BotStatus(fake_bot())
+        interaction = fake_interaction(999)
+        with patch.object(module, "OWNER_ID", 1):
+            await BotStatus.botstatus.callback(cog, interaction)
+        interaction.response.send_message.assert_awaited_once()
+        self.assertTrue(interaction.response.send_message.await_args.kwargs["ephemeral"])
+        interaction.response.defer.assert_not_awaited()
+        interaction.followup.send.assert_not_awaited()
+
+    async def test_unset_owner_id_refuses_everyone(self):
+        cog = BotStatus(fake_bot())
+        interaction = fake_interaction(0)
+        with patch.object(module, "OWNER_ID", 0):
+            await BotStatus.botstatus.callback(cog, interaction)
+        interaction.response.send_message.assert_awaited_once()
+        interaction.followup.send.assert_not_awaited()
+
+    async def test_owner_gets_private_report(self):
+        cog = BotStatus(fake_bot())
+        interaction = fake_interaction(1)
+        with patch.object(module, "OWNER_ID", 1):
+            await BotStatus.botstatus.callback(cog, interaction)
+        self.assertTrue(interaction.response.defer.await_args.kwargs["ephemeral"])
+        sent = interaction.followup.send.await_args
+        self.assertTrue(sent.kwargs["ephemeral"])
+        text = embed_text(sent.kwargs["embed"])
+        for heading in ("Bot", "Raspberry Pi", "Service and updates", "Photo share", "ARK server", "Features and relay"):
+            self.assertIn(heading, text)
+        self.assertIn("Players online** 2", text)
+
+    async def test_failing_section_degrades_without_breaking_the_report(self):
+        cog = BotStatus(fake_bot())
+        with patch.object(module, "read_cpu_temp", side_effect=RuntimeError("boom")):
+            embed = await cog.build_embed()
+        text = embed_text(embed)
+        self.assertIn("unavailable", text)
+        self.assertIn("ARK server", text)
+
+    async def test_hot_cpu_unreachable_ark_and_missing_share_raise_the_alarm(self):
+        bot = fake_bot({"PhotoSaver": SimpleNamespace(store=SimpleNamespace(verify=lambda: (_ for _ in ()).throw(OSError("x"))))})
+        bot.ark_rcon_service.status = AsyncMock(return_value=ArkStatus(False, False, error="RCON server unavailable"))
+        cog = BotStatus(bot)
+        with patch.object(module, "read_cpu_temp", return_value=82.0):
+            embed = await cog.build_embed()
+        self.assertIn("Needs attention", embed.description)
+        for expected in ("CPU hot", "ARK RCON unreachable", "photo share unavailable"):
+            self.assertIn(expected, embed.description)
+        self.assertEqual(embed.colour, module.discord.Colour.orange())
+
+    async def test_ark_check_times_out_instead_of_hanging(self):
+        async def hang():
+            await asyncio.sleep(10)
+        bot = fake_bot()
+        bot.ark_rcon_service.status = hang
+        cog = BotStatus(bot)
+        with patch.object(module, "STATUS_TIMEOUT", 0.05):
+            embed = await cog.build_embed()
+        self.assertIn("timed out", embed_text(embed))
+
+    async def test_relay_counters_and_flags_are_shown(self):
+        counters = SimpleNamespace(received=5, queued=4, sent=9, rejected=1, failed=0, duplicate=120, queue_full=0,
+                                   reject_reasons={"rate-limit": 1})
+        chat = SimpleNamespace(counters=counters)
+        bot = fake_bot({"ArkChat": chat}, extensions=["cogs.chat"])
+        text, problems = BotStatus(bot)._relay_section()
+        self.assertIn("received 5", text)
+        self.assertIn("sent 9", text)
+        self.assertIn("rate-limit 1", text)
+        self.assertIn("ChatGPT** 🟢 on", text)
+        self.assertEqual(problems, [])
+
+    async def test_report_never_contains_secrets(self):
+        with patch.dict("os.environ", {"ARK_RCON_PASSWORD": "hunter2-secret", "DISCORD_TOKEN": "tok-secret"}):
+            embed = await BotStatus(fake_bot()).build_embed()
+        text = embed_text(embed)
+        self.assertNotIn("hunter2-secret", text)
+        self.assertNotIn("tok-secret", text)
+
+
+class HelpListingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_help_marks_botstatus_as_owner_only(self):
+        from src.cogs.core import Core
+        commands_ = [SimpleNamespace(name=name, description="d", checks=[]) for name in ("botstatus", "roll")]
+        bot = SimpleNamespace(tree=SimpleNamespace(get_commands=lambda guild=None: commands_))
+        interaction = SimpleNamespace(guild=None, response=SimpleNamespace(send_message=AsyncMock()))
+        await Core.help_slash.callback(Core(bot), interaction)
+        text = interaction.response.send_message.await_args.args[0]
+        self.assertIn("/botstatus — d 🔒 (Owner only)", text)
+        self.assertNotIn("/roll — d 🔒", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

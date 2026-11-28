@@ -30,6 +30,7 @@ server are off until you switch them on in `.env`.
 - [ARK ⇄ Discord chat relay](#-ark--discord-chat-relay)
 - [ARK player, outage and death announcements](#-ark-player-outage-and-death-announcements)
 - [ARK survivor statistics](#-ark-survivor-statistics)
+- [Owner status report](#-owner-status-report)
 - [Audio player and libraries](#-audio-player-and-libraries)
 - [Dice and dad jokes](#-dice-and-dad-jokes)
 - [PhotoSaver](#-photosaver)
@@ -49,6 +50,7 @@ server are off until you switch them on in `.env`.
 |---|---|---|
 | 💬 | **ARK chat relay** | Two-way chat between one Discord channel and the in-game ARK chat. In-game text is posted as `**ARK** …`; Discord text reaches the game as `Name (Discord): message`. |
 | 🦖 | **ARK monitoring** | Live player list, RCON status, join/leave posts, outage/recovery alerts, death announcements and playtime leaderboards. |
+| 🩺 | **Owner status report** | `/botstatus` gives you a private health check of the bot, the Pi, the photo share, the ARK server and the relay. |
 | 🎧 | **Audio player** | Plays long D&D recap recordings in voice channels with Pause/Resume/Stop/Volume buttons and scoped personal, channel and server libraries. |
 | 🎲 | **Dice roller** | `XdY±Z` with advantage and disadvantage. |
 | 😂 | **Dad jokes** | Free, family-friendly jokes with a D&D collection, 😂/🙄 voting and a monthly leaderboard. |
@@ -70,6 +72,7 @@ Use `/help` in Discord for the live list (it reads the registered commands, so i
 | `/help` | Lists every available command (private reply). | Everyone |
 | `/about` | Version, latency, uptime and owner. | Everyone |
 | `/sync` | Publishes the current command set globally. Run it after any change to command definitions. | Owner (hidden from non-admins) |
+| `/botstatus` | Private health report: bot, Pi, photo share, ARK and relay. See [Owner status report](#-owner-status-report). | Owner (hidden from non-admins) |
 
 ### Dice and fun
 
@@ -166,6 +169,28 @@ Enabled with `ARK_PLAYER_NOTIFICATIONS=true`; posts go only to `ARK_CHANNEL_ID`.
 With `ARK_STATS_ENABLED=true` the bot records accumulated playtime and last-seen time per survivor in a local SQLite file.
 Failed polls pause the clock, so an outage is never credited as playtime. Use `/ark stats show` and `/ark stats leaderboard`;
 death counts, zombified deaths and the last cause are included when death tracking is on.
+
+---
+
+## 🩺 Owner status report
+
+`/botstatus` is owner-only (`OWNER_ID`), hidden from non-admins, and always replies privately. `/about` stays the public, basic version.
+It is read-only and never shows secrets, hosts, ports or file paths.
+
+| Section | What it shows |
+|---|---|
+| 🤖 Bot | Version, running Git commit and branch, uptime, latency, server count |
+| 🍓 Raspberry Pi | CPU temperature, load, memory, disk, Pi uptime and power health (under-voltage or throttling, now or earlier since boot) |
+| 🔄 Service and updates | Crash restarts of the systemd service and the last line of the most recent updater run |
+| 📷 Photo share | Whether the network share is mounted and verified |
+| 🦖 ARK server | Live RCON check, players online, outage state and consecutive failed polls |
+| 💬 Features and relay | Which features are switched on, plus relay counters since the last restart |
+
+The top of the report says **Everything looks healthy** or lists what needs attention (hot CPU, disk or memory nearly full, Pi throttling,
+photo share unmounted, ARK unreachable, or an updater run that rolled back). Each section is collected on its own, so one failing probe shows
+as "unavailable" instead of breaking the report. The relay counters cover both directions combined.
+
+Run `/sync` once after deploying the first version that includes this command.
 
 ---
 
@@ -464,6 +489,7 @@ discord-bot-pi/
 │   │   ├── core.py           # /help
 │   │   ├── about.py          # /about
 │   │   ├── admin.py          # /sync
+│   │   ├── botstatus.py      # /botstatus (owner-only health report)
 │   │   ├── roll.py           # /roll, /adv, /dis
 │   │   ├── dadjoke.py        # /dadjoke, /dadjoke-leaderboard
 │   │   ├── audio.py          # /play, /stop, /volume, /importaudio
@@ -501,7 +527,7 @@ pip install -r requirements-dev.txt   # adds pytest, used by the audio tests
 python -B -m unittest discover -s tests -v
 ```
 
-The suite (110 tests) runs without Discord, an ARK server or a mounted network share. Please add tests with every behavior change.
+The suite (126 tests) runs without Discord, an ARK server or a mounted network share. Please add tests with every behavior change.
 
 GitHub Actions (`.github/workflows/tests.yml`) runs the same command on Python 3.11 for every pull request and every push to `main`,
 so a failing test shows up as a red check on the PR before anything is merged. The Pi's updater runs the suite again before it restarts the bot.

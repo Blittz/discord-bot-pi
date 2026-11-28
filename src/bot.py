@@ -36,6 +36,7 @@ CORE_EXTENSIONS = (
     "cogs.roll",
     "cogs.admin",
     "cogs.about",
+    "cogs.botstatus",
     "cogs.dadjoke",
     "cogs.photosaver",
     "cogs.events",
