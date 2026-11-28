@@ -155,7 +155,50 @@ class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
         cog = BotStatus(bot)
         with patch.object(module, "STATUS_TIMEOUT", 0.05):
             embed = await cog.build_embed()
-        self.assertIn("timed out", embed_text(embed))
+        self.assertIn("busy or slow", embed_text(embed))
+        self.assertNotIn("timed out", embed_text(embed))
+
+    async def test_ark_uses_poller_state_without_a_live_rcon_call(self):
+        import time as _time
+        players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
+                                  latest_snapshot={"a": "A", "b": "B"}, last_success=_time.monotonic() - 12)
+        bot = fake_bot({"ArkPlayers": players})
+        text, problems = await BotStatus(bot)._ark_section()
+        bot.ark_rcon_service.status.assert_not_awaited()
+        self.assertIn("responding", text)
+        self.assertIn("Players online** 2", text)
+        self.assertIn("12s ago", text)
+        self.assertEqual(problems, [])
+
+    async def test_ark_slow_poller_is_flagged_as_slow_not_down(self):
+        players = SimpleNamespace(polling_enabled=True, _rcon_failures=4, _outage_announced=False,
+                                  latest_snapshot=None, last_success=None)
+        bot = fake_bot({"ArkPlayers": players})
+        text, problems = await BotStatus(bot)._ark_section()
+        bot.ark_rcon_service.status.assert_not_awaited()
+        self.assertIn("slow or not responding", text)
+        self.assertIn("4", text)
+        self.assertEqual(problems, ["ARK RCON slow or failing (4 failed polls in a row)"])
+
+    async def test_ark_before_first_poll_is_not_an_error(self):
+        players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
+                                  latest_snapshot=None, last_success=None)
+        text, problems = await BotStatus(fake_bot({"ArkPlayers": players}))._ark_section()
+        self.assertIn("waiting for the first poll", text)
+        self.assertEqual(problems, [])
+
+    async def test_ark_outage_state_is_shown(self):
+        players = SimpleNamespace(polling_enabled=True, _rcon_failures=5, _outage_announced=True,
+                                  latest_snapshot=None, last_success=None)
+        text, _ = await BotStatus(fake_bot({"ArkPlayers": players}))._ark_section()
+        self.assertIn("offline announced", text)
+
+    async def test_ark_falls_back_to_live_check_when_polling_is_off(self):
+        players = SimpleNamespace(polling_enabled=False)
+        bot = fake_bot({"ArkPlayers": players})
+        text, _ = await BotStatus(bot)._ark_section()
+        bot.ark_rcon_service.status.assert_awaited_once()
+        self.assertIn("reachable and authenticated", text)
 
     async def test_relay_counters_and_flags_are_shown(self):
         counters = SimpleNamespace(received=5, queued=4, sent=9, rejected=1, failed=0, duplicate=120, queue_full=0,

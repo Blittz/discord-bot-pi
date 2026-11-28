@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
 
@@ -65,6 +66,8 @@ class ArkPlayers(commands.Cog):
         self._availability_initialized = self.stats.server_outage()
         self._rcon_failures = 0
         self._outage_announced = self.stats.server_outage()
+        self.polling_enabled = ENABLED or STATS_ENABLED
+        self.last_success: float | None = None  # time.monotonic() of the last good ListPlayers
         self.queue: asyncio.Queue[PlayerAnnouncement] = asyncio.Queue(maxsize=MAX_QUEUE)
         self._worker = asyncio.create_task(self._delivery_worker())
         self._death_task = asyncio.create_task(self._death_collector())
@@ -117,6 +120,7 @@ class ArkPlayers(commands.Cog):
         self._outage_announced = False
         self.stats.set_server_outage(False)
         self.latest_snapshot = dict(current)
+        self.last_success = time.monotonic()
         if STATS_ENABLED:
             self.stats.record_snapshot(current)
         if recovered and RELAY_TO_DISCORD:

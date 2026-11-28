@@ -34,6 +34,18 @@ class ArkPlayerNotificationTests(unittest.IsolatedAsyncioTestCase):
         cog._enqueue.assert_not_awaited()
         self.assertEqual(cog.snapshot, {"id:a": "Alice"})
 
+    async def test_successful_poll_records_last_success_and_failure_does_not(self):
+        cog = self.make_cog()
+        cog.last_success = None
+        cog.service.player_snapshot.return_value = {"id:a": "Alice"}
+        await cog._poll_once()
+        recorded = cog.last_success
+        self.assertIsNotNone(recorded)
+        cog.service.player_snapshot.side_effect = TimeoutError()
+        await cog._poll_once()
+        self.assertEqual(cog.last_success, recorded)
+        self.assertEqual(cog._rcon_failures, 1)
+
     async def test_join_and_leave_announcements(self):
         cog = self.make_cog({"id:a": "Alice"})
         cog.service.player_snapshot.return_value = {"id:b": "Bob"}
