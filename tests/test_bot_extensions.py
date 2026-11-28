@@ -14,7 +14,7 @@ class ExtensionSelectionTest(unittest.TestCase):
         self.assertEqual(set(extensions_to_load(True)) - set(extensions_to_load(False)), {"cogs.chat"})
 
     def test_core_cogs_always_load(self):
-        for ext in ("cogs.core", "cogs.admin", "cogs.about", "cogs.botstatus", "cogs.audio", "cogs.photosaver", "cogs.ark"):
+        for ext in ("cogs.core", "cogs.admin", "cogs.about", "cogs.botstatus", "cogs.ark_metrics", "cogs.audio", "cogs.photosaver", "cogs.ark"):
             self.assertIn(ext, extensions_to_load(False))
 
 

@@ -8,7 +8,10 @@ import re
 import select
 import socket
 import struct
+import time
 from dataclasses import dataclass
+
+from src.ark_perf import ArkPerfLog, shared_perf_log
 
 
 HOST_DEFAULT = "192.168.1.10"
@@ -25,11 +28,22 @@ _PLAYER_ID = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
 class SourceRconClient:
     """Minimal dependency-free Source RCON client."""
 
-    def __init__(self, host: str, port: int, password: str, timeout: float):
+    phases: dict | None = None  # per-step timings; set by __init__ (tests may build the object without it)
+
+    def __init__(self, host: str, port: int, password: str, timeout: float, phases: dict | None = None):
+        # `phases` collects how long each step took (and which step a failure happened in) for the performance log.
+        self.phases = phases if phases is not None else {}
+        self.phases["stage"] = "connect"
+        started = time.monotonic()
         self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.phases["connect"] = time.monotonic() - started
         self.sock.settimeout(timeout)
         self._next_id = 1
+        self.phases["stage"] = "auth"
+        started = time.monotonic()
         self._authenticate(password)
+        self.phases["auth"] = time.monotonic() - started
+        self.phases["stage"] = "command"
 
     def __enter__(self):
         return self
@@ -78,6 +92,7 @@ class SourceRconClient:
         is_server_chat = allow_chat and command.startswith("ServerChat ") and len(command) > len("ServerChat ")
         if command not in allowed and not is_server_chat:
             raise ValueError("command is not permitted by the service")
+        command_started = time.monotonic()
         request_id = self._send_packet(2, command)
         chunks = []
         total = 0
@@ -102,6 +117,8 @@ class SourceRconClient:
                 raise ValueError("RCON response exceeds packet limit")
         finally:
             self.sock.settimeout(original_timeout)
+            if self.phases is not None:
+                self.phases["command"] = time.monotonic() - command_started
         return "".join(chunks)
 
     def run(self, command: str) -> str:
@@ -163,7 +180,10 @@ class ArkStatus:
 
 
 class ArkRconService:
-    def __init__(self, host: str | None = None, port: int | None = None, timeout: float | None = None, password: str | None = None):
+    def __init__(self, host: str | None = None, port: int | None = None, timeout: float | None = None, password: str | None = None,
+                 perf: ArkPerfLog | None = None):
+        self.perf = perf
+        self._phases: dict = {}
         self.host = host or os.getenv("ARK_RCON_HOST", HOST_DEFAULT)
         self.port = port or int(os.getenv("ARK_RCON_PORT", str(PORT_DEFAULT)))
         self.timeout = timeout or float(os.getenv("ARK_RCON_TIMEOUT", str(TIMEOUT_DEFAULT)))
@@ -173,42 +193,56 @@ class ArkRconService:
     def _players_sync(self) -> list[str]:
         if not self.password:
             raise PermissionError("RCON password is not configured")
-        with SourceRconClient(self.host, self.port, self.password, self.timeout) as client:
+        with SourceRconClient(self.host, self.port, self.password, self.timeout, phases=self._phases) as client:
             return parse_players(client.run("ListPlayers"))
 
     def _player_snapshot_sync(self) -> dict[str, str]:
         if not self.password:
             raise PermissionError("RCON password is not configured")
-        with SourceRconClient(self.host, self.port, self.password, self.timeout) as client:
+        with SourceRconClient(self.host, self.port, self.password, self.timeout, phases=self._phases) as client:
             return parse_player_snapshot(client.run("ListPlayers"))
 
     def _chat_sync(self) -> str:
         if not self.password:
             raise PermissionError("RCON password is not configured")
-        with SourceRconClient(self.host, self.port, self.password, self.timeout) as client:
+        with SourceRconClient(self.host, self.port, self.password, self.timeout, phases=self._phases) as client:
             return client.get_chat()
 
     def _server_chat_sync(self, text: str) -> None:
         if not self.password:
             raise PermissionError("RCON password is not configured")
-        with SourceRconClient(self.host, self.port, self.password, self.timeout) as client:
+        with SourceRconClient(self.host, self.port, self.password, self.timeout, phases=self._phases) as client:
             client.server_chat(text)
 
-    async def players(self) -> list[str]:
+    async def _timed(self, op: str, func, *args, count=None):
+        """Run one RCON exchange under the shared lock and log how long it waited and ran."""
+        queued = time.monotonic()
         async with self._operation_lock:
-            return await asyncio.to_thread(self._players_sync)
+            started = time.monotonic()
+            waited = started - queued
+            phases = self._phases = {}
+            try:
+                result = await asyncio.to_thread(func, *args)
+            except BaseException as exc:
+                if self.perf is not None:
+                    self.perf.record(op, waited, time.monotonic() - started, False, type(exc).__name__, phases=phases)
+                raise
+            if self.perf is not None:
+                self.perf.record(op, waited, time.monotonic() - started, True,
+                                 players=count(result) if count else None, phases=phases)
+            return result
+
+    async def players(self) -> list[str]:
+        return await self._timed("players", self._players_sync, count=len)
 
     async def player_snapshot(self) -> dict[str, str]:
-        async with self._operation_lock:
-            return await asyncio.to_thread(self._player_snapshot_sync)
+        return await self._timed("player_snapshot", self._player_snapshot_sync, count=len)
 
     async def chat(self) -> str:
-        async with self._operation_lock:
-            return await asyncio.to_thread(self._chat_sync)
+        return await self._timed("chat", self._chat_sync)
 
     async def server_chat(self, text: str) -> None:
-        async with self._operation_lock:
-            await asyncio.to_thread(self._server_chat_sync, text)
+        await self._timed("server_chat", self._server_chat_sync, text)
 
     async def status(self) -> ArkStatus:
         try:
@@ -227,6 +261,6 @@ class ArkRconService:
 def shared_ark_service(bot) -> ArkRconService:
     service = getattr(bot, "ark_rcon_service", None)
     if service is None:
-        service = ArkRconService()
+        service = ArkRconService(perf=shared_perf_log())
         bot.ark_rcon_service = service
     return service

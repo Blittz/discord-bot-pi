@@ -31,6 +31,7 @@ server are off until you switch them on in `.env`.
 - [ARK player, outage and death announcements](#-ark-player-outage-and-death-announcements)
 - [ARK survivor statistics](#-ark-survivor-statistics)
 - [Owner status report](#-owner-status-report)
+- [Performance log](#-performance-log)
 - [Audio player and libraries](#-audio-player-and-libraries)
 - [Dice and dad jokes](#-dice-and-dad-jokes)
 - [PhotoSaver](#-photosaver)
@@ -185,7 +186,7 @@ It is read-only and never shows secrets, hosts, ports or file paths.
 | 🍓 Raspberry Pi | CPU temperature, load, memory, disk, Pi uptime and power health (under-voltage or throttling, now or earlier since boot) |
 | 🔄 Service and updates | Crash restarts of the systemd service and the last line of the most recent updater run |
 | 📷 Photo share | Whether the network share is mounted and verified |
-| 🦖 ARK server | RCON health from the player poller (players online, last good poll, failed polls in a row, outage state). This adds no load to the game server; a live check is used only when player polling is off |
+| 🦖 ARK server | RCON health from the player poller (players online, last good poll, failed polls in a row, outage state) plus 24-hour RCON speed (median, p95, slowest, failures) and server FPS (typical, worst minute, stalled minutes). This adds no load to the game server; a live check is used only when player polling is off |
 | 💬 Features and relay | Which features are switched on, plus relay counters since the last restart |
 
 The top of the report says **Everything looks healthy** or lists what needs attention (hot CPU, disk or memory nearly full, Pi throttling,
@@ -193,6 +194,47 @@ photo share unmounted, ARK unreachable, or an updater run that rolled back). Eac
 as "unavailable" instead of breaking the report. The relay counters cover both directions combined.
 
 Run `/sync` once after deploying the first version that includes this command.
+
+---
+
+## 📈 Performance log
+
+To troubleshoot game-server lag, the bot keeps a short-lived performance log in a small local database,
+`~/.local/state/discord-bot/ark-performance.sqlite3` (file mode `0600`). It never stores chat text, player names or IDs,
+hosts, passwords or exception messages.
+
+**RCON calls** (`rcon_calls`): one row per call the bot makes.
+
+| Column | Meaning |
+|---|---|
+| `ts`, `op` | When, and which fixed call: `players`, `player_snapshot`, `chat` or `server_chat` |
+| `wait_ms` | Time queued behind other RCON calls (the bot's own backlog) |
+| `run_ms` | Time the exchange itself took, including time-outs (the game server's response time) |
+| `connect_ms`, `auth_ms`, `command_ms` | The same time split into TCP connect, RCON login and command phases. `command_ms` includes a fixed 0.5 s end-of-response wait |
+| `ok`, `error`, `stage` | Whether it worked, the exception class name, and the phase a failure happened in |
+| `players` | Player count, for player-list calls |
+
+**Game minutes** (`game_minutes`): one row per minute, derived from the game log the bot already reads for death tracking.
+
+| Column | Meaning |
+|---|---|
+| `fps_median`, `fps_min` | Estimated server frame rate. Each log line carries the engine frame counter, so the counter change between two lines a few seconds apart gives the frame rate. A healthy ARK server runs about 30 |
+| `horde_deaths`, `joins`, `leaves` | Counts of those log events |
+| `save_ms_max` | Longest world save in the minute |
+| `loading` | `1` while the server was starting up or in its first 3 minutes after reporting "started" (its FPS is not meaningful then) |
+
+Limits: FPS can only be estimated while the log is busy (lines a few seconds apart), so quiet periods have no estimate, and a total
+freeze with no log lines at all shows up in the RCON timings instead. On first start the bot back-fills history from the log files
+already on disk.
+
+- **Retention:** 7 days by default (`ARK_PERF_LOG_DAYS`). Older rows are deleted at startup and then every hour. `0` turns recording off.
+- **Failures are harmless:** if the database cannot be written, RCON and the bot carry on normally.
+- **`/botstatus`** shows a 24-hour RCON speed line and a server FPS line, and flags an active stall (recent FPS below 10).
+- **Hourly report** (read-only), from the repository directory:
+
+```bash
+.venv/bin/python -m tools.ark_perf_report 24
+```
 
 ---
 
@@ -329,6 +371,7 @@ All settings live in a private `.env` file (never committed). Use plain values w
 | Variable | Default | Purpose |
 |---|---|---|
 | `ARK_RCON_HOST` / `ARK_RCON_PORT` / `ARK_RCON_PASSWORD` | | RCON connection. The password is never printed or logged. |
+| `ARK_PERF_LOG_DAYS` | `7` | How many days of RCON timings and game-log metrics to keep in a small local database (`0` turns recording off). See [Performance log](#-performance-log). |
 | `ARK_RCON_TIMEOUT` | `5` | RCON socket timeout in seconds. Raise it (for example `20`) if the game server answers RCON slowly while players are online. |
 | `ARK_CHANNEL_ID` | `0` | The one channel used for relay and announcements. |
 | `ARK_RELAY_TO_DISCORD` | `false` | ARK chat → Discord. |
@@ -498,12 +541,15 @@ discord-bot-pi/
 │   │   ├── ark.py            # /ark players, status, stats
 │   │   ├── ark_chat.py       # ARK <-> Discord chat relay
 │   │   ├── ark_players.py    # Join/leave, outage and death announcements
+│   │   ├── ark_metrics.py    # Performance metrics from the game log (no commands)
 │   │   ├── photosaver.py     # Attachment saver
 │   │   ├── events.py         # Scheduled-event feed
 │   │   ├── chat.py           # /ai + @mention (only loaded when AI_ENABLED)
 │   │   └── template.py       # Starting point for new cogs
 │   ├── ark_service.py        # ARK RCON client (fixed, allow-listed commands)
 │   ├── ark_stats.py          # Playtime and death statistics (SQLite)
+│   ├── ark_perf.py           # 7-day performance log: RCON timings and game-log metrics (SQLite)
+│   ├── game_metrics.py       # Server FPS and event counts from the game log
 │   ├── audio_storage.py      # Scoped audio libraries and quotas
 │   ├── photo_storage.py      # Fail-closed network photo storage
 │   ├── attachment_policy.py  # Age-restricted channel gate
@@ -513,6 +559,7 @@ discord-bot-pi/
 ├── tests/                    # unittest suite
 ├── tools/
 │   ├── update-bot.sh         # Safe updater with tests, health check and rollback
+│   ├── ark_perf_report.py      # Hourly performance report (read-only)
 │   └── ark_rcon_diagnostic.py  # ARK RCON diagnostics
 ├── requirements.txt
 └── README.md
@@ -529,7 +576,7 @@ pip install -r requirements-dev.txt   # adds pytest, used by the audio tests
 python -B -m unittest discover -s tests -v
 ```
 
-The suite (132 tests) runs without Discord, an ARK server or a mounted network share. Please add tests with every behavior change.
+The suite (180 tests) runs without Discord, an ARK server or a mounted network share. Please add tests with every behavior change.
 
 GitHub Actions (`.github/workflows/tests.yml`) runs the same command on Python 3.11 for every pull request and every push to `main`,
 so a failing test shows up as a red check on the PR before anything is merged. The Pi's updater runs the suite again before it restarts the bot.

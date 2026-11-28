@@ -21,6 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from src.ark_perf import STALL_FPS
 from src.ark_service import shared_ark_service
 from src.ark_stats import DEATH_TRACKING_ENABLED, STATS_ENABLED
 
@@ -245,8 +246,38 @@ class BotStatus(commands.Cog):
             return self._ark_from_poller(players)
         return await self._ark_live_check()
 
-    @staticmethod
-    def _ark_from_poller(players) -> tuple[str, list[str]]:
+    def _perf_lines(self) -> tuple[list[str], list[str]]:
+        """RCON speed and server FPS from the performance log (nothing when it is not recording)."""
+        perf = getattr(shared_ark_service(self.bot), "perf", None)
+        if perf is None or not getattr(perf, "available", False):
+            return [], []
+        lines: list[str] = []
+        problems: list[str] = []
+
+        def clock(ts):
+            return datetime.fromtimestamp(ts).strftime("%I:%M %p").lstrip("0")
+
+        rcon = perf.rcon_summary(24)
+        if rcon:
+            phases = ""
+            if rcon.get("command_median_ms") is not None:
+                phases = (f" (connect {(rcon['connect_median_ms'] or 0) / 1000:.1f}s · login {(rcon['auth_median_ms'] or 0) / 1000:.1f}s"
+                          f" · command {rcon['command_median_ms'] / 1000:.1f}s)")
+            lines.append(f"**RCON speed (24h)** median {rcon['median_ms'] / 1000:.1f}s{phases} · p95 {rcon['p95_ms'] / 1000:.1f}s · "
+                         f"slowest {rcon['max_ms'] / 1000:.1f}s at {clock(rcon['max_ts'])} · failed {rcon['failures']}/{rcon['calls']}")
+        else:
+            lines.append("**RCON speed (24h)** no calls recorded yet")
+        game = perf.game_summary(24)
+        if game:
+            horde = f" ({game['stalled_with_horde']} during horde activity)" if game["stalled_minutes"] and game["stalled_with_horde"] else ""
+            lines.append(f"**Server FPS (24h)** typical {game['typical_fps']:.0f} · worst minute {game['worst_fps']:.1f} at "
+                         f"{clock(game['worst_ts'])} · stalled minutes {game['stalled_minutes']}{horde}")
+            recent = perf.recent_fps(5)
+            if recent is not None and recent < STALL_FPS:
+                problems.append(f"ARK server stalling (about {recent:.1f} FPS)")
+        return lines, problems
+
+    def _ark_from_poller(self, players) -> tuple[str, list[str]]:
         """Use the player poller's own recent results: no extra RCON load on the game server,
         and no queueing behind the bot's other RCON calls."""
         problems: list[str] = []
@@ -262,7 +293,10 @@ class BotStatus(commands.Cog):
             line = f"**RCON** ⚠️ slow or not responding · **Failed polls in a row** {failures} · **Last good poll** {age}"
             problems.append(f"ARK RCON slow or failing ({failures} failed polls in a row)")
         outage = bool(getattr(players, "_outage_announced", False))
-        return f"{line}\n**Outage state** {'🔴 offline announced' if outage else '🟢 none'}", problems
+        text = f"{line}\n**Outage state** {'🔴 offline announced' if outage else '🟢 none'}"
+        extra, extra_problems = self._perf_lines()
+        problems.extend(extra_problems)
+        return "\n".join([text] + extra), problems
 
     async def _ark_live_check(self) -> tuple[str, list[str]]:
         """Fallback when player polling is off: one live RCON status call."""
@@ -279,6 +313,9 @@ class BotStatus(commands.Cog):
             problems.append("ARK RCON not authenticated")
         else:
             lines = [f"**RCON** ✅ reachable and authenticated · **Players online** {len(status.players)}"]
+        extra, extra_problems = self._perf_lines()
+        lines.extend(extra)
+        problems.extend(extra_problems)
         return "\n".join(lines), problems
 
     def _relay_section(self) -> tuple[str, list[str]]:

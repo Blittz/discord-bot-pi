@@ -44,6 +44,7 @@ CORE_EXTENSIONS = (
     "cogs.ark",
     "cogs.ark_chat",
     "cogs.ark_players",
+    "cogs.ark_metrics",
 )
 
 
