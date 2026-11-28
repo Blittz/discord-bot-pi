@@ -180,6 +180,29 @@ class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("4", text)
         self.assertEqual(problems, ["ARK RCON slow or failing (4 failed polls in a row)"])
 
+    async def test_rcon_speed_summary_is_shown_when_recording(self):
+        import tempfile
+        from pathlib import Path
+        from src.rcon_timings import RconTimings
+        timings = RconTimings(Path(tempfile.mkdtemp()) / "t.sqlite3", 7)
+        for run in (0.4, 0.6, 18.2):
+            timings.record("players", 0, run, True, players=1)
+        timings.record("chat", 0, 20.0, False, "TimeoutError")
+        players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
+                                  latest_snapshot={"a": "A"}, last_success=None)
+        bot = fake_bot({"ArkPlayers": players})
+        bot.ark_rcon_service.timings = timings
+        text, _ = await BotStatus(bot)._ark_section()
+        self.assertIn("RCON speed (24h)", text)
+        self.assertIn("slowest 20.0s", text)
+        self.assertIn("failed 1/4", text)
+
+    async def test_rcon_speed_line_absent_when_not_recording(self):
+        players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
+                                  latest_snapshot={"a": "A"}, last_success=None)
+        text, _ = await BotStatus(fake_bot({"ArkPlayers": players}))._ark_section()
+        self.assertNotIn("RCON speed", text)
+
     async def test_ark_before_first_poll_is_not_an_error(self):
         players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
                                   latest_snapshot=None, last_success=None)

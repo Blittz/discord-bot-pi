@@ -245,8 +245,19 @@ class BotStatus(commands.Cog):
             return self._ark_from_poller(players)
         return await self._ark_live_check()
 
-    @staticmethod
-    def _ark_from_poller(players) -> tuple[str, list[str]]:
+    def _rcon_speed_line(self) -> str | None:
+        """Summary of the last 24 h of recorded RCON calls (None when not recording)."""
+        timings = getattr(shared_ark_service(self.bot), "timings", None)
+        if timings is None or not getattr(timings, "available", False):
+            return None
+        stats = timings.summary(24)
+        if not stats:
+            return "**RCON speed (24h)** no calls recorded yet"
+        slowest_at = datetime.fromtimestamp(stats["max_ts"]).strftime("%I:%M %p").lstrip("0")
+        return (f"**RCON speed (24h)** median {stats['median_ms'] / 1000:.1f}s · p95 {stats['p95_ms'] / 1000:.1f}s · "
+                f"slowest {stats['max_ms'] / 1000:.1f}s at {slowest_at} · failed {stats['failures']}/{stats['calls']}")
+
+    def _ark_from_poller(self, players) -> tuple[str, list[str]]:
         """Use the player poller's own recent results: no extra RCON load on the game server,
         and no queueing behind the bot's other RCON calls."""
         problems: list[str] = []
@@ -262,7 +273,9 @@ class BotStatus(commands.Cog):
             line = f"**RCON** ⚠️ slow or not responding · **Failed polls in a row** {failures} · **Last good poll** {age}"
             problems.append(f"ARK RCON slow or failing ({failures} failed polls in a row)")
         outage = bool(getattr(players, "_outage_announced", False))
-        return f"{line}\n**Outage state** {'🔴 offline announced' if outage else '🟢 none'}", problems
+        text = f"{line}\n**Outage state** {'🔴 offline announced' if outage else '🟢 none'}"
+        speed = self._rcon_speed_line()
+        return (text + "\n" + speed if speed else text), problems
 
     async def _ark_live_check(self) -> tuple[str, list[str]]:
         """Fallback when player polling is off: one live RCON status call."""
@@ -279,6 +292,9 @@ class BotStatus(commands.Cog):
             problems.append("ARK RCON not authenticated")
         else:
             lines = [f"**RCON** ✅ reachable and authenticated · **Players online** {len(status.players)}"]
+        speed = self._rcon_speed_line()
+        if speed:
+            lines.append(speed)
         return "\n".join(lines), problems
 
     def _relay_section(self) -> tuple[str, list[str]]:

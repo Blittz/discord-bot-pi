@@ -8,7 +8,10 @@ import re
 import select
 import socket
 import struct
+import time
 from dataclasses import dataclass
+
+from src.rcon_timings import RconTimings, shared_rcon_timings
 
 
 HOST_DEFAULT = "192.168.1.10"
@@ -163,7 +166,9 @@ class ArkStatus:
 
 
 class ArkRconService:
-    def __init__(self, host: str | None = None, port: int | None = None, timeout: float | None = None, password: str | None = None):
+    def __init__(self, host: str | None = None, port: int | None = None, timeout: float | None = None, password: str | None = None,
+                 timings: RconTimings | None = None):
+        self.timings = timings
         self.host = host or os.getenv("ARK_RCON_HOST", HOST_DEFAULT)
         self.port = port or int(os.getenv("ARK_RCON_PORT", str(PORT_DEFAULT)))
         self.timeout = timeout or float(os.getenv("ARK_RCON_TIMEOUT", str(TIMEOUT_DEFAULT)))
@@ -194,21 +199,34 @@ class ArkRconService:
         with SourceRconClient(self.host, self.port, self.password, self.timeout) as client:
             client.server_chat(text)
 
-    async def players(self) -> list[str]:
+    async def _timed(self, op: str, func, *args, count=None):
+        """Run one RCON exchange under the shared lock and log how long it waited and ran."""
+        queued = time.monotonic()
         async with self._operation_lock:
-            return await asyncio.to_thread(self._players_sync)
+            started = time.monotonic()
+            waited = started - queued
+            try:
+                result = await asyncio.to_thread(func, *args)
+            except BaseException as exc:
+                if self.timings is not None:
+                    self.timings.record(op, waited, time.monotonic() - started, False, type(exc).__name__)
+                raise
+            if self.timings is not None:
+                self.timings.record(op, waited, time.monotonic() - started, True,
+                                    players=count(result) if count else None)
+            return result
+
+    async def players(self) -> list[str]:
+        return await self._timed("players", self._players_sync, count=len)
 
     async def player_snapshot(self) -> dict[str, str]:
-        async with self._operation_lock:
-            return await asyncio.to_thread(self._player_snapshot_sync)
+        return await self._timed("player_snapshot", self._player_snapshot_sync, count=len)
 
     async def chat(self) -> str:
-        async with self._operation_lock:
-            return await asyncio.to_thread(self._chat_sync)
+        return await self._timed("chat", self._chat_sync)
 
     async def server_chat(self, text: str) -> None:
-        async with self._operation_lock:
-            await asyncio.to_thread(self._server_chat_sync, text)
+        await self._timed("server_chat", self._server_chat_sync, text)
 
     async def status(self) -> ArkStatus:
         try:
@@ -227,6 +245,6 @@ class ArkRconService:
 def shared_ark_service(bot) -> ArkRconService:
     service = getattr(bot, "ark_rcon_service", None)
     if service is None:
-        service = ArkRconService()
+        service = ArkRconService(timings=shared_rcon_timings())
         bot.ark_rcon_service = service
     return service
