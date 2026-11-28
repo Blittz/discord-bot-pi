@@ -183,15 +183,15 @@ class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_rcon_speed_summary_is_shown_when_recording(self):
         import tempfile
         from pathlib import Path
-        from src.rcon_timings import RconTimings
-        timings = RconTimings(Path(tempfile.mkdtemp()) / "t.sqlite3", 7)
+        from src.ark_perf import ArkPerfLog
+        timings = ArkPerfLog(Path(tempfile.mkdtemp()) / "t.sqlite3", 7)
         for run in (0.4, 0.6, 18.2):
             timings.record("players", 0, run, True, players=1)
         timings.record("chat", 0, 20.0, False, "TimeoutError")
         players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
                                   latest_snapshot={"a": "A"}, last_success=None)
         bot = fake_bot({"ArkPlayers": players})
-        bot.ark_rcon_service.timings = timings
+        bot.ark_rcon_service.perf = timings
         text, _ = await BotStatus(bot)._ark_section()
         self.assertIn("RCON speed (24h)", text)
         self.assertIn("slowest 20.0s", text)
@@ -202,6 +202,29 @@ class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
                                   latest_snapshot={"a": "A"}, last_success=None)
         text, _ = await BotStatus(fake_bot({"ArkPlayers": players}))._ark_section()
         self.assertNotIn("RCON speed", text)
+
+    async def test_server_fps_summary_and_active_stall_alarm(self):
+        import tempfile
+        import time as _time
+        from pathlib import Path
+        from src.ark_perf import ArkPerfLog
+        perf = ArkPerfLog(Path(tempfile.mkdtemp()) / "t.sqlite3", 7)
+        now = _time.time()
+        perf.record_game_minutes([
+            {"minute_ts": int(now // 60) * 60 - 7200, "lines": 9, "fps_samples": 5, "fps_median": 30.0, "fps_min": 29.0,
+             "horde_deaths": 0, "save_ms_max": None, "joins": 0, "leaves": 0, "loading": False},
+            {"minute_ts": int(now // 60) * 60 - 120, "lines": 9, "fps_samples": 5, "fps_median": 0.6, "fps_min": 0.2,
+             "horde_deaths": 40, "save_ms_max": None, "joins": 0, "leaves": 0, "loading": False}])
+        players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
+                                  latest_snapshot={"a": "A"}, last_success=None)
+        bot = fake_bot({"ArkPlayers": players})
+        bot.ark_rcon_service.perf = perf
+        text, problems = await BotStatus(bot)._ark_section()
+        self.assertIn("Server FPS (24h)", text)
+        self.assertIn("worst minute 0.2", text)
+        self.assertIn("stalled minutes 1 (1 during horde activity)", text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("ARK server stalling", problems[0])
 
     async def test_ark_before_first_poll_is_not_an_error(self):
         players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
