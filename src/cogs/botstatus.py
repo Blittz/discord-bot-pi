@@ -31,7 +31,7 @@ REPO_DIR = Path(__file__).resolve().parents[2]
 UPDATE_LOG = Path(os.getenv("UPDATE_LOG_FILE", "~/update-bot.log")).expanduser()
 SERVICE_NAME = os.getenv("BOT_SERVICE_NAME", "discord-bot.service")
 THERMAL_FILE = "/sys/class/thermal/thermal_zone0/temp"
-STATUS_TIMEOUT = 8.0
+STATUS_TIMEOUT = 25.0  # live fallback only; a loaded game server can take 10-20 s to answer RCON
 TEMP_WARN_C = 75.0
 DISK_WARN_PERCENT = 90
 MEMORY_WARN_PERCENT = 90
@@ -240,11 +240,37 @@ class BotStatus(commands.Cog):
         return "✅ Mounted and verified", []
 
     async def _ark_section(self) -> tuple[str, list[str]]:
+        players = self.bot.get_cog("ArkPlayers")
+        if players is not None and getattr(players, "polling_enabled", False):
+            return self._ark_from_poller(players)
+        return await self._ark_live_check()
+
+    @staticmethod
+    def _ark_from_poller(players) -> tuple[str, list[str]]:
+        """Use the player poller's own recent results: no extra RCON load on the game server,
+        and no queueing behind the bot's other RCON calls."""
+        problems: list[str] = []
+        failures = getattr(players, "_rcon_failures", 0)
+        snapshot = getattr(players, "latest_snapshot", None)
+        last_ok = getattr(players, "last_success", None)
+        age = f"{format_duration(time.monotonic() - last_ok)} ago" if last_ok is not None else "none yet"
+        if failures == 0 and snapshot is not None:
+            line = f"**RCON** ✅ responding · **Players online** {len(snapshot)} · **Last good poll** {age}"
+        elif failures == 0:
+            line = "**RCON** ⚪ waiting for the first poll"
+        else:
+            line = f"**RCON** ⚠️ slow or not responding · **Failed polls in a row** {failures} · **Last good poll** {age}"
+            problems.append(f"ARK RCON slow or failing ({failures} failed polls in a row)")
+        outage = bool(getattr(players, "_outage_announced", False))
+        return f"{line}\n**Outage state** {'🔴 offline announced' if outage else '🟢 none'}", problems
+
+    async def _ark_live_check(self) -> tuple[str, list[str]]:
+        """Fallback when player polling is off: one live RCON status call."""
         problems: list[str] = []
         try:
             status = await asyncio.wait_for(shared_ark_service(self.bot).status(), STATUS_TIMEOUT)
         except asyncio.TimeoutError:
-            return "❌ RCON check timed out", ["ARK RCON timed out"]
+            return f"⚠️ RCON busy or slow (no answer within {STATUS_TIMEOUT:.0f}s)", ["ARK RCON busy or slow"]
         if not status.reachable:
             lines = [f"**RCON** ❌ unreachable ({status.error})"]
             problems.append("ARK RCON unreachable")
@@ -253,11 +279,6 @@ class BotStatus(commands.Cog):
             problems.append("ARK RCON not authenticated")
         else:
             lines = [f"**RCON** ✅ reachable and authenticated · **Players online** {len(status.players)}"]
-        players = self.bot.get_cog("ArkPlayers")
-        if players is not None:
-            outage = bool(getattr(players, "_outage_announced", False))
-            failures = getattr(players, "_rcon_failures", 0)
-            lines.append(f"**Outage state** {'🔴 offline announced' if outage else '🟢 none'} · **Consecutive failed polls** {failures}")
         return "\n".join(lines), problems
 
     def _relay_section(self) -> tuple[str, list[str]]:
