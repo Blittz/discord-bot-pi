@@ -23,6 +23,7 @@ from discord.ext import commands
 
 from src.ark_perf import STALL_FPS
 from src.ark_service import shared_ark_service
+from src.photo_health import MESSAGES as PHOTO_MESSAGES, run_write_probe
 from src.ark_stats import DEATH_TRACKING_ENABLED, STATS_ENABLED
 
 log = logging.getLogger(__name__)
@@ -238,7 +239,33 @@ class BotStatus(commands.Cog):
             await asyncio.to_thread(cog.store.verify)
         except Exception:
             return "❌ Network share **not mounted or not verified**; photo saving is paused", ["photo share unavailable"]
-        return "✅ Mounted and verified", []
+        problems: list[str] = []
+        probe = getattr(cog.store, "probe_write", None)
+        if probe is None:
+            lines = ["✅ Mounted and verified"]
+        else:
+            ok, code = await asyncio.to_thread(run_write_probe, cog.store)
+            if ok:
+                lines = ["✅ Mounted, verified and **writable** (live write test passed)"]
+            else:
+                lines = [f"❌ **{PHOTO_MESSAGES[code]}** (live write test failed)"]
+                problems.append(PHOTO_MESSAGES[code].lower())
+        health = getattr(self.bot, "photo_health", None)
+        if health is not None:
+            stats = health.stats()
+            when = "never" if stats["last_save_ts"] is None else f"{format_duration(time.time() - stats['last_save_ts'])} ago"
+            lines.append(f"**Photos saved since restart** {stats['saves_ok']} · **failed** {stats['saves_failed']} · **last saved** {when}")
+            if stats["problems_24h"]:
+                parts = ", ".join(f"{name} ×{count}" for name, count in sorted(stats["problems_24h"].items()))
+                lines.append(f"**Problems seen (24h):** {parts}")
+            for code in health.issues():
+                text = PHOTO_MESSAGES[code].lower()
+                if text not in problems:
+                    problems.append(text)
+            if health.issues():
+                lines.append("⚠️ **Active alert** (shown as the red border on the photo viewer): "
+                             + "; ".join(PHOTO_MESSAGES[code] for code in health.issues()))
+        return "\n".join(lines), problems
 
     async def _ark_section(self) -> tuple[str, list[str]]:
         players = self.bot.get_cog("ArkPlayers")

@@ -185,7 +185,7 @@ It is read-only and never shows secrets, hosts, ports or file paths.
 | 🤖 Bot | Version, running Git commit and branch, uptime, latency, server count |
 | 🍓 Raspberry Pi | CPU temperature, load, memory, disk, Pi uptime and power health (under-voltage or throttling, now or earlier since boot) |
 | 🔄 Service and updates | Crash restarts of the systemd service and the last line of the most recent updater run |
-| 📷 Photo share | Whether the network share is mounted and verified |
+| 📷 Photo share | Mount check plus a live write test, photos saved and failed since restart, 24-hour problems and any active alert (the viewer's red border) |
 | 🦖 ARK server | RCON health from the player poller (players online, last good poll, failed polls in a row, outage state) plus 24-hour RCON speed (median, p95, slowest, failures) and server FPS (typical, worst minute, stalled minutes). This adds no load to the game server; a live check is used only when player polling is off |
 | 💬 Features and relay | Which features are switched on, plus relay counters since the last restart |
 
@@ -325,6 +325,33 @@ Keep migration inventories and evidence outside Git.
 Folder names keep readable Unicode, replace Windows-forbidden characters, strip trailing spaces and dots, and escape reserved device names.
 </details>
 
+### Photo-saving health and the viewer's red border
+
+PhotoSaver reports its own health, so a broken share never fails silently. The bot publishes a small private status file,
+`~/.local/state/discord-photo-viewer/bot-health.json` (file `0600`, directory `0700`, atomic replace; override with `BOT_HEALTH_FILE`
+in both applications). The photo viewer reads it every 30 seconds and shows the same **red edge and warning line** it uses for its
+other faults. The file holds only timestamps and fixed issue codes, never paths, names, messages or IDs, and the viewer supplies its own
+wording for each code.
+
+Every two minutes the bot runs a **live write test**: it creates, syncs and removes one tiny hidden file (`.bot-write-check`) in the photo
+root through the same mount-anchored directory handle real saves use. A passing mount check alone is not enough, because a share that is
+read-only on the Windows side still mounts as `rw` on the Pi. Failures need more than one failed sample before they show, and clear
+automatically on recovery:
+
+| Issue | Shown when | Clears when |
+|---|---|---|
+| Share read-only / no write permission / full / unavailable | Two failed write tests or failed saves | One passing write test or successful save |
+| Photo downloads failing | Two download or integrity failures in 30 minutes | A photo saves |
+| Discord channel checks failing | Two failed age-restriction lookups in 30 minutes (photos are skipped) | Any successful lookup |
+| Photo folders need review | A save was refused for a folder-mapping or identity conflict (kept 6 hours) | Restart, or 6 hours |
+| Discord connection lost | Gateway down for about a minute | Reconnects |
+| Photo saver not running | The photo cog is not loaded | Restart |
+| *(viewer-side)* Bot not responding / status unavailable | The file is stale (over 3 minutes) or missing | The bot writes again |
+
+Not counted as faults: a deleted message or expired link, age-restricted channels (skipped by design), and quiet periods with no photos.
+`/botstatus` runs the same live write test on demand and shows photos saved and failed since restart, problems seen in 24 hours, and any
+active alert.
+
 ---
 
 ## 📅 Scheduled-event feed
@@ -404,6 +431,7 @@ All settings live in a private `.env` file (never committed). Use plain values w
 | `PHOTO_SAVE_DIR` | `~/discord-photos` | Photo destination (must be inside the required mount). |
 | `PHOTO_REQUIRED_MOUNT` | | Mounted share the destination must live on. |
 | `PHOTO_CHANNEL_MAP` | `~/.local/state/discord-photo-saver/channels.json` | Private server/channel folder map. |
+| `BOT_HEALTH_FILE` | `~/.local/state/discord-photo-viewer/bot-health.json` | Status file the photo viewer reads (set the same path in both apps). |
 | `SCHEDULED_EVENTS_FILE` | `~/.local/state/discord-photo-viewer/events.json` | Event feed output. |
 | `AI_ENABLED` | `false` | Turns on `/ai` and @mention replies. |
 | `OPENAI_API_KEY` | | Needed only when AI is enabled. |
@@ -543,6 +571,7 @@ discord-bot-pi/
 │   │   ├── ark_players.py    # Join/leave, outage and death announcements
 │   │   ├── ark_metrics.py    # Performance metrics from the game log (no commands)
 │   │   ├── photosaver.py     # Attachment saver
+│   │   ├── photo_health.py   # Heartbeat and live write test for the viewer (no commands)
 │   │   ├── events.py         # Scheduled-event feed
 │   │   ├── chat.py           # /ai + @mention (only loaded when AI_ENABLED)
 │   │   └── template.py       # Starting point for new cogs
@@ -553,6 +582,7 @@ discord-bot-pi/
 │   ├── audio_storage.py      # Scoped audio libraries and quotas
 │   ├── photo_storage.py      # Fail-closed network photo storage
 │   ├── attachment_policy.py  # Age-restricted channel gate
+│   ├── photo_health.py       # Photo-saving health tracker and viewer status file
 │   ├── scheduled_events.py   # Event feed exporter
 │   ├── joke_ratings.py       # Dad-joke votes (SQLite)
 │   └── dnd_jokes.py          # Curated D&D jokes
@@ -576,7 +606,7 @@ pip install -r requirements-dev.txt   # adds pytest, used by the audio tests
 python -B -m unittest discover -s tests -v
 ```
 
-The suite (180 tests) runs without Discord, an ARK server or a mounted network share. Please add tests with every behavior change.
+The suite (221 tests) runs without Discord, an ARK server or a mounted network share. Please add tests with every behavior change.
 
 GitHub Actions (`.github/workflows/tests.yml`) runs the same command on Python 3.11 for every pull request and every push to `main`,
 so a failing test shows up as a red check on the PR before anything is merged. The Pi's updater runs the suite again before it restarts the bot.

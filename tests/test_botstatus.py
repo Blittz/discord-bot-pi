@@ -226,6 +226,43 @@ class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("ARK server stalling", problems[0])
 
+    async def test_share_section_runs_live_write_test_and_shows_photo_health(self):
+        from pathlib import Path
+        import tempfile
+        from src.photo_health import PhotoHealth
+        store = SimpleNamespace(verify=lambda: None, probe_write=lambda: None)
+        bot = fake_bot({"PhotoSaver": SimpleNamespace(store=store)})
+        bot.photo_health = PhotoHealth(Path(tempfile.mkdtemp()) / "h.json")
+        bot.photo_health.record_save_ok()
+        text, problems = await BotStatus(bot)._share_section()
+        self.assertIn("writable", text)
+        self.assertIn("Photos saved since restart** 1", text)
+        self.assertEqual(problems, [])
+
+    async def test_share_section_flags_a_share_that_mounts_but_cannot_be_written(self):
+        import errno
+        def denied():
+            raise PermissionError(errno.EACCES, "denied")
+        store = SimpleNamespace(verify=lambda: None, probe_write=denied)
+        text, problems = await BotStatus(fake_bot({"PhotoSaver": SimpleNamespace(store=store)}))._share_section()
+        self.assertIn("no write permission", text)
+        self.assertIn("live write test failed", text)
+        self.assertEqual(problems, ["photo saving blocked: no write permission on the share"])
+
+    async def test_share_section_shows_active_alerts_and_recent_problems(self):
+        from pathlib import Path
+        import tempfile
+        from src.photo_health import PhotoHealth
+        store = SimpleNamespace(verify=lambda: None, probe_write=lambda: None)
+        bot = fake_bot({"PhotoSaver": SimpleNamespace(store=store)})
+        health = bot.photo_health = PhotoHealth(Path(tempfile.mkdtemp()) / "h.json")
+        health.record_save_failure("failing"); health.record_save_failure("failing")
+        text, problems = await BotStatus(bot)._share_section()
+        self.assertIn("Active alert", text)
+        self.assertIn("red border", text)
+        self.assertIn("failing ×2", text)
+        self.assertEqual(problems, ["photo downloads are failing"])
+
     async def test_ark_before_first_poll_is_not_an_error(self):
         players = SimpleNamespace(polling_enabled=True, _rcon_failures=0, _outage_announced=False,
                                   latest_snapshot=None, last_success=None)
