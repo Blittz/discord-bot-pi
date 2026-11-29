@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 from src.photo_storage import NetworkPhotoStore, sanitize
 from src.attachment_policy import attachment_skip_reason
+from src.photo_health import classify_error, shared_photo_health
 
 log = logging.getLogger(__name__)
 PHOTO_BASE_DIR = Path(os.getenv("PHOTO_SAVE_DIR", "~/discord-photos")).expanduser().absolute()
@@ -51,6 +52,7 @@ class PhotoSaver(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.store = NetworkPhotoStore(PHOTO_BASE_DIR, REQUIRED_MOUNT, STATE_FILE)
+        self.health = shared_photo_health(bot)
         self._storage_lock = asyncio.Lock()
         try:
             self.store.verify()
@@ -71,11 +73,17 @@ class PhotoSaver(commands.Cog):
             return
         channel_id = channel.id
         channel_name = str(getattr(channel, "name", channel_id))
+        health = getattr(self, "health", None)
         for attachment in _iter_downloadable_attachments(attachments):
             pending = None
             async with self._storage_lock:
                 try:
                     reason = await attachment_skip_reason(self.bot.http, channel_id)
+                    if health is not None:
+                        if reason == "restriction-metadata-unavailable":
+                            health.record_save_failure("discord")
+                        else:
+                            health.record_discord_ok()
                     if reason:
                         log.info("PhotoSaver skipped channel=%s reason=%s", channel_id, reason)
                         continue
@@ -87,7 +95,12 @@ class PhotoSaver(commands.Cog):
                     await attachment.save(pending.file)
                     await asyncio.to_thread(pending.finish, attachment.size)
                     log.info("PhotoSaver saved attachment=%s channel=%s", attachment.id, channel_id)
+                    if health is not None:
+                        health.record_save_ok()
                 except Exception as error:
+                    # A deleted message or expired link says nothing about the system's health.
+                    if health is not None and not isinstance(error, discord.NotFound):
+                        health.record_save_failure(classify_error(error))
                     # Exception messages can contain signed CDN URLs; log the type only.
                     log.error("PhotoSaver download failed attachment=%s channel=%s reason=%s",
                               attachment.id, channel_id, type(error).__name__)

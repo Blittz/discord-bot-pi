@@ -39,6 +39,7 @@ CORE_EXTENSIONS = (
     "cogs.botstatus",
     "cogs.dadjoke",
     "cogs.photosaver",
+    "cogs.photo_health",
     "cogs.events",
     "cogs.audio",
     "cogs.ark",

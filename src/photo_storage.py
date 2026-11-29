@@ -10,6 +10,9 @@ import unicodedata
 import uuid
 
 
+PROBE_NAME = '.bot-write-check'   # one fixed hidden file, so a failed cleanup can never accumulate files
+
+
 class StorageUnavailable(OSError):
     pass
 
@@ -198,6 +201,27 @@ class NetworkPhotoStore:
         if self.mapping.get('schema_version') != 2:
             raise StorageConflict('Legacy mapping must be migrated while downloads are stopped')
         self.validate_mapping()
+
+    def probe_write(self):
+        """Prove saving can work: create, sync and remove one tiny hidden file in the photo root.
+
+        Uses the same mount-anchored directory descriptor and checks as real saves, so it fails when the share is
+        unmounted, read-only (client side), not writable by this account (server side), full or unreachable.
+        Raises OSError; never touches photos."""
+        base_fd, _identity = open_base(self.base, self.mount, self.fs)
+        try:
+            fd = os.open(PROBE_NAME, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=base_fd)
+            try:
+                os.write(fd, b'x')
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.unlink(PROBE_NAME, dir_fd=base_fd)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(base_fd)
 
     def validate_mapping(self):
         servers = self.mapping.get('servers')
